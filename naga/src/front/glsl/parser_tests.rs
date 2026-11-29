@@ -859,4 +859,36 @@ fn expressions() {
         "#,
         )
         .unwrap();
+
+    // Constant matrices with too many columns, or columns of the wrong size
+    for call in [
+        "determinant(mat2(1., 2., 3., 4., 5., 6., 7., 8., 9., 10., 11., 12., 13., 14., 15., 16., 17., 18.))",
+        "transpose(mat4(1., 2., 3., 4., 5., 6., 7., 8., 9., 10., 11., 12., 13., 14., 15., 16., 17., 18., 19., 20.))",
+        "determinant(mat3(vec2(1.), vec2(2.), vec2(3.)))",
+        "transpose(mat2(vec3(1.), vec3(2.)))",
+    ] {
+        frontend
+            .parse(
+                &Options::from(ShaderStage::Vertex),
+                &alloc::format!("#version 450\nvoid main() {{ {call}; }}"),
+            )
+            .unwrap_err();
+    }
+
+    // Calls with `double` arguments are not evaluated, as their results
+    // could not be converted to `float`.
+    frontend
+        .parse(
+            &Options::from(ShaderStage::Vertex),
+            r#"
+        #  version 450
+        void main() {
+            float a = float(mix(double(1.0), double(3.0), double(0.5)));
+            float b = float(smoothstep(double(0.0), double(2.0), double(1.0)));
+            mat2 c = mat2(transpose(dmat2(1.0, 2.0, 3.0, 4.0)));
+            float d = float(determinant(dmat2(1.0, 2.0, 3.0, 4.0)));
+        }
+        "#,
+        )
+        .unwrap();
 }

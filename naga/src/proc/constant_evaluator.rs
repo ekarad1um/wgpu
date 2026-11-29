@@ -443,6 +443,14 @@ impl LiteralVector {
     }
 }
 
+/// A matrix, with its components in column-major order.
+struct FlattenedMatrix {
+    components: ArrayVec<Handle<Expression>, 16>,
+    columns: crate::VectorSize,
+    rows: crate::VectorSize,
+    scalar: crate::Scalar,
+}
+
 /// A macro for matching on [`LiteralVector`] variants.
 ///
 /// `Float` variant expands to `F16`, `F32`, `F64` and `AbstractFloat`.
@@ -913,6 +921,8 @@ pub enum ConstantEvaluatorError {
     InvalidRelationalArg(RelationalFunction),
     #[error("value of `low` is greater than `high` for clamp built-in function")]
     InvalidClamp,
+    #[error("value of `edge0` is equal to `edge1` for smoothstep built-in function")]
+    InvalidSmoothStep,
     #[error("Constructor expects {expected} components, found {actual}")]
     InvalidVectorComposeLength { expected: usize, actual: usize },
     #[error("Constructor must only contain vector or scalar arguments")]
@@ -1767,6 +1777,9 @@ impl<'a> ConstantEvaluator<'a> {
                     |e1, e2, e3| { Ok([e1.mul_add(e2, e3)]) }
                 )
             }
+            crate::MathFunction::Mix if !self.is_f64(arg) => {
+                self.mix(arg, arg1.unwrap(), arg2.unwrap(), span)
+            }
             crate::MathFunction::Step => {
                 component_wise_float(self, span, [arg, arg1.unwrap()], |x| match x {
                     Float::Abstract([edge, x]) => {
@@ -1779,6 +1792,9 @@ impl<'a> ConstantEvaluator<'a> {
                         f16::zero()
                     }])),
                 })
+            }
+            crate::MathFunction::SmoothStep if !self.is_f64(arg) => {
+                self.smoothstep(arg, arg1.unwrap(), arg2.unwrap(), span)
             }
             crate::MathFunction::Sqrt => {
                 component_wise_float!(self, span, [arg], |e| {
@@ -1796,6 +1812,8 @@ impl<'a> ConstantEvaluator<'a> {
                     Float::F16([e]) => Ok(Float::F16([f16::from_f32(1. / f32::from(e).sqrt())])),
                 })
             }
+            crate::MathFunction::Transpose if !self.is_f64(arg) => self.transpose(arg, span),
+            crate::MathFunction::Determinant if !self.is_f64(arg) => self.determinant(arg, span),
 
             // bits
             crate::MathFunction::CountTrailingZeros => {
@@ -2186,6 +2204,208 @@ impl<'a> ConstantEvaluator<'a> {
             },
             span,
         )
+    }
+
+    fn mix(
+        &mut self,
+        e1: Handle<Expression>,
+        e2: Handle<Expression>,
+        e3: Handle<Expression>,
+        span: Span,
+    ) -> Result<Handle<Expression>, ConstantEvaluatorError> {
+        // https://www.w3.org/TR/WGSL/#mix-builtin
+        let e1 = self.extract_vec(e1, true)?;
+        let e2 = self.extract_vec(e2, true)?;
+        let e3 = self.extract_vec(e3, true)?;
+        if e1.len() != e2.len() || (e3.len() != e1.len() && e3.len() != 1) {
+            return Err(ConstantEvaluatorError::InvalidMathArg);
+        }
+
+        let result = match_literal_vector!(match (e1, e2, e3) => LiteralVector {
+            Float => |e1, e2, e3| {
+                float_mix(e1, e2, e3)
+                    .ok_or_else(|| ConstantEvaluatorError::Overflow("mix".into()))?
+            },
+        })?;
+        result.register_as_evaluated_expr(self, span)
+    }
+
+    fn smoothstep(
+        &mut self,
+        edge0: Handle<Expression>,
+        edge1: Handle<Expression>,
+        x: Handle<Expression>,
+        span: Span,
+    ) -> Result<Handle<Expression>, ConstantEvaluatorError> {
+        // https://www.w3.org/TR/WGSL/#smoothstep-builtin
+        let edge0 = self.extract_vec(edge0, true)?;
+        let edge1 = self.extract_vec(edge1, true)?;
+        let x = self.extract_vec(x, true)?;
+        if edge0.len() != edge1.len() || edge0.len() != x.len() {
+            return Err(ConstantEvaluatorError::InvalidMathArg);
+        }
+
+        let result = match_literal_vector!(match (edge0, edge1, x) => LiteralVector {
+            Float => |edge0, edge1, x| { float_smoothstep(edge0, edge1, x)? },
+        })?;
+        result.register_as_evaluated_expr(self, span)
+    }
+
+    fn transpose(
+        &mut self,
+        m: Handle<Expression>,
+        span: Span,
+    ) -> Result<Handle<Expression>, ConstantEvaluatorError> {
+        let FlattenedMatrix {
+            components,
+            columns,
+            rows,
+            scalar,
+        } = self.extract_matrix(m, span)?;
+        let (nc, nr) = (columns as usize, rows as usize);
+
+        let column_ty = self.types.insert(
+            Type {
+                name: None,
+                inner: TypeInner::Vector {
+                    size: columns,
+                    scalar,
+                },
+            },
+            span,
+        );
+        let ty = self.types.insert(
+            Type {
+                name: None,
+                inner: TypeInner::Matrix {
+                    columns: rows,
+                    rows: columns,
+                    scalar,
+                },
+            },
+            span,
+        );
+
+        let transposed = (0..nr)
+            .map(|r| {
+                let column = Expression::Compose {
+                    ty: column_ty,
+                    components: (0..nc).map(|c| components[c * nr + r]).collect(),
+                };
+                self.register_evaluated_expr(column, span)
+            })
+            .collect::<Result<_, _>>()?;
+        self.register_evaluated_expr(
+            Expression::Compose {
+                ty,
+                components: transposed,
+            },
+            span,
+        )
+    }
+
+    fn determinant(
+        &mut self,
+        m: Handle<Expression>,
+        span: Span,
+    ) -> Result<Handle<Expression>, ConstantEvaluatorError> {
+        let m = self.extract_matrix(m, span)?;
+        if m.columns != m.rows {
+            return Err(ConstantEvaluatorError::InvalidMathArg);
+        }
+        self.cofactor_expansion(&m.components, m.columns as usize, span)
+    }
+
+    /// The determinant of the `n` by `n` matrix `m`, whose components are in
+    /// column-major order, expanded along its first column.
+    fn cofactor_expansion(
+        &mut self,
+        m: &[Handle<Expression>],
+        n: usize,
+        span: Span,
+    ) -> Result<Handle<Expression>, ConstantEvaluatorError> {
+        if n == 1 {
+            return Ok(m[0]);
+        }
+
+        let mut determinant = None;
+        for r in 0..n {
+            let mut minor = ArrayVec::<_, 9>::new();
+            for c in 1..n {
+                for i in 0..n {
+                    if i != r {
+                        minor.push(m[c * n + i]);
+                    }
+                }
+            }
+            let minor = self.cofactor_expansion(&minor, n - 1, span)?;
+            let term = self.binary_op(BinaryOperator::Multiply, m[r], minor, span)?;
+            determinant = Some(match determinant {
+                None => term,
+                Some(sum) if r % 2 == 0 => self.binary_op(BinaryOperator::Add, sum, term, span)?,
+                Some(sum) => self.binary_op(BinaryOperator::Subtract, sum, term, span)?,
+            });
+        }
+        Ok(determinant.unwrap())
+    }
+
+    fn extract_matrix(
+        &mut self,
+        expr: Handle<Expression>,
+        span: Span,
+    ) -> Result<FlattenedMatrix, ConstantEvaluatorError> {
+        let expr = self.eval_zero_value_and_splat(expr, span)?;
+        let Expression::Compose { ty, ref components } = self.expressions[expr] else {
+            return Err(ConstantEvaluatorError::InvalidMathArg);
+        };
+        let TypeInner::Matrix {
+            columns,
+            rows,
+            scalar,
+        } = self.types[ty].inner
+        else {
+            return Err(ConstantEvaluatorError::InvalidMathArg);
+        };
+
+        // `expr` has not been validated, so it can have any number of columns
+        // of any type.
+        if components.len() != columns as usize {
+            return Err(ConstantEvaluatorError::InvalidMathArg);
+        }
+        let mut flattened = ArrayVec::new();
+        for &column in components {
+            let Expression::Compose { ty, ref components } = self.expressions[column] else {
+                return Err(ConstantEvaluatorError::InvalidMathArg);
+            };
+            if !matches!(self.types[ty].inner, TypeInner::Vector { .. }) {
+                return Err(ConstantEvaluatorError::InvalidMathArg);
+            }
+            let start = flattened.len();
+            for component in
+                crate::proc::flatten_compose(ty, components, self.expressions, self.types)
+            {
+                flattened.push(component);
+            }
+            if flattened.len() - start != rows as usize {
+                return Err(ConstantEvaluatorError::InvalidMathArg);
+            }
+        }
+
+        Ok(FlattenedMatrix {
+            components: flattened,
+            columns,
+            rows,
+            scalar,
+        })
+    }
+
+    /// Return whether `expr` is a scalar, vector or matrix of `f64`.
+    ///
+    /// Much of this module rejects `f64` operands, so a call evaluated to an
+    /// `f64` value could make a valid program an error.
+    fn is_f64(&self, expr: Handle<Expression>) -> bool {
+        self.resolve_type(expr)
+            .is_ok_and(|ty| ty.inner_with(self.types).scalar() == Some(crate::Scalar::F64))
     }
 
     /// Extract the values of a `vecN` from `expr`.
@@ -3805,6 +4025,52 @@ impl<'a> ConstantEvaluator<'a> {
             _ => Err(ConstantEvaluatorError::SelectAcceptRejectTypeMismatch),
         }
     }
+}
+
+/// Return `e1 * (1 - e3) + e2 * e3` for each component, or `None` if a
+/// result is not finite. `e3` holds a factor per component or a single one.
+fn float_mix<F>(e1: &[F], e2: &[F], e3: &[F]) -> Option<ArrayVec<F, { crate::VectorSize::MAX }>>
+where
+    F: num_traits::Float,
+{
+    let mut out = ArrayVec::new();
+    for ((&a, &b), &t) in e1.iter().zip(e2).zip(e3.iter().cycle()) {
+        let r = a * (F::one() - t) + b * t;
+        if !r.is_finite() {
+            return None;
+        }
+        out.push(r);
+    }
+    Some(out)
+}
+
+/// Return `t * t * (3 - 2 * t)` for each component, where `t` is
+/// `(x - edge0) / (edge1 - edge0)` clamped to `0..=1`.
+fn float_smoothstep<F>(
+    edge0: &[F],
+    edge1: &[F],
+    x: &[F],
+) -> Result<ArrayVec<F, { crate::VectorSize::MAX }>, ConstantEvaluatorError>
+where
+    F: num_traits::Float,
+{
+    let two = F::one() + F::one();
+
+    let mut out = ArrayVec::new();
+    for ((&edge0, &edge1), &x) in edge0.iter().zip(edge1).zip(x) {
+        if edge0 == edge1 {
+            return Err(ConstantEvaluatorError::InvalidSmoothStep);
+        }
+        let width = edge1 - edge0;
+        let t = (x - edge0) / width;
+        // The clamp below would hide an overflow of either.
+        if !width.is_finite() || !t.is_finite() {
+            return Err(ConstantEvaluatorError::Overflow("smoothstep".into()));
+        }
+        let t = t.max(F::zero()).min(F::one());
+        out.push(t * t * (two + F::one() - two * t));
+    }
+    Ok(out)
 }
 
 /// If `dot(e2, e3)` is negative, `e1` returns, otherwise `-e1`.

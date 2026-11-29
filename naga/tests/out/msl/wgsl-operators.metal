@@ -17,11 +17,14 @@ constant bool short_circuit_4_ = true;
 
 metal::float4 builtins(
 ) {
+    metal::float4 zero = v_f32_zero;
     int s1_ = true ? 1 : 0;
     metal::float4 s2_ = true ? v_f32_one : v_f32_zero;
     metal::float4 s3_ = metal::float4(1.0, 1.0, 1.0, 1.0);
-    metal::float4 m1_ = metal::mix(v_f32_zero, v_f32_one, v_f32_half);
-    metal::float4 m2_ = metal::mix(v_f32_zero, v_f32_one, 0.1);
+    metal::float4 _e14 = zero;
+    metal::float4 m1_ = metal::mix(_e14, v_f32_one, v_f32_half);
+    metal::float4 _e18 = zero;
+    metal::float4 m2_ = metal::mix(_e18, v_f32_one, 0.1);
     float b1_ = as_type<float>(1);
     metal::float4 b2_ = as_type<metal::float4>(v_i32_one);
     metal::int4 v_i32_zero = metal::int4(0, 0, 0, 0);

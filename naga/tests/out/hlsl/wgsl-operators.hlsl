@@ -11,11 +11,15 @@ static const bool short_circuit_4_ = true;
 
 float4 builtins()
 {
+    float4 zero = v_f32_zero;
+
     int s1_ = (true ? int(1) : int(0));
     float4 s2_ = (true ? v_f32_one : v_f32_zero);
     float4 s3_ = float4(1.0, 1.0, 1.0, 1.0);
-    float4 m1_ = lerp(v_f32_zero, v_f32_one, v_f32_half);
-    float4 m2_ = lerp(v_f32_zero, v_f32_one, 0.1);
+    float4 _e14 = zero;
+    float4 m1_ = lerp(_e14, v_f32_one, v_f32_half);
+    float4 _e18 = zero;
+    float4 m2_ = lerp(_e18, v_f32_one, 0.1);
     float b1_ = asfloat(int(1));
     float4 b2_ = asfloat(v_i32_one);
     int4 v_i32_zero = int4(int(0), int(0), int(0), int(0));

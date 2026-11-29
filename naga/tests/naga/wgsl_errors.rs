@@ -4819,6 +4819,158 @@ fn const_eval_geometry_overflow() {
     }
 }
 
+/// Constant evaluation of `mix` and `smoothstep`.
+///
+/// The values below are chosen so that every result is exact.
+#[test]
+fn const_eval_mix_smoothstep() {
+    check_success(
+        "
+        enable f16;
+
+        // mix is `e1 * (1 - e3) + e2 * e3`, so a factor outside 0..1 extrapolates.
+        const_assert mix(1.0, 3.0, 0.5) == 2.0;
+        const_assert mix(1.0, 3.0, 0.0) == 1.0;
+        const_assert mix(1.0, 3.0, 1.0) == 3.0;
+        const_assert mix(1.0, 3.0, 2.0) == 5.0;
+        const_assert mix(1, 3, 0.5) == 2.0;
+        const_assert mix(1f, 3f, 0.5f) == 2f;
+        const_assert mix(1h, 3h, 0.5h) == 2h;
+
+        // `e2 - e1` would overflow here, but the formula has no such step.
+        const_assert mix(-3e38f, 3e38f, 0.5f) == 0f;
+
+        // The factor is either per component or a single scalar.
+        const_assert all(mix(vec3(1.0, 2.0, 4.0), vec3(3.0, 6.0, 8.0), vec3(0.0, 0.5, 1.0)) == vec3(1.0, 4.0, 8.0));
+        const_assert all(mix(vec2(1.0, 2.0), vec2(3.0, 6.0), 0.5) == vec2(2.0, 4.0));
+        const_assert all(mix(vec3f(), vec3(vec2(2.0, 4.0), 6.0), 0.5) == vec3f(1.0, 2.0, 3.0));
+
+        // smoothstep is `t * t * (3 - 2 * t)`, where `t` is
+        // `(x - edge0) / (edge1 - edge0)` clamped to 0..1.
+        const_assert smoothstep(0.0, 2.0, 1.0) == 0.5;
+        const_assert smoothstep(0.0, 4.0, 1.0) == 0.15625;
+        const_assert smoothstep(0.0, 2.0, -1.0) == 0.0;
+        const_assert smoothstep(0.0, 2.0, 3.0) == 1.0;
+        const_assert smoothstep(0, 2, 1) == 0.5;
+        const_assert smoothstep(0f, 2f, 1f) == 0.5f;
+        const_assert smoothstep(0h, 2h, 1h) == 0.5h;
+        const_assert all(smoothstep(vec2(0.0), vec2(2.0, 4.0), vec2(1.0)) == vec2(0.5, 0.15625));
+
+        // The curve descends when `edge0` is greater than `edge1`.
+        const_assert smoothstep(4.0, 0.0, 1.0) == 0.84375;
+        ",
+    );
+}
+
+/// An overflow inside the formula of `mix` or `smoothstep` is a shader
+/// creation error, and so are equal edges.
+#[test]
+fn const_eval_mix_smoothstep_errors() {
+    check_error_matches(
+        "const x = mix(3e38f, -3e38f, 2f);",
+        "mix operation overflowed",
+    );
+    check_error_matches(
+        "const x = mix(vec2(1.0, 1e308), vec2(2.0, -1e308), 2.0);",
+        "mix operation overflowed",
+    );
+
+    // `edge1 - edge0` overflows, although the result would be 0.5.
+    check_error_matches(
+        "const x = smoothstep(-3e38f, 3e38f, 0f);",
+        "smoothstep operation overflowed",
+    );
+    // The quotient overflows, although it would be clamped to 1.
+    check_error_matches(
+        "const x = smoothstep(0.0, 1e-300, 1e300);",
+        "smoothstep operation overflowed",
+    );
+
+    check_error_matches(
+        "const x = smoothstep(1.0, 1.0, 0.5);",
+        "value of `edge0` is equal to `edge1`",
+    );
+    check_error_matches(
+        "const x = smoothstep(vec2(0.0, 1.0), vec2(1.0), vec2(0.5));",
+        "value of `edge0` is equal to `edge1`",
+    );
+    // The call is a const-expression inside a function too.
+    check_error_matches(
+        "fn f() -> f32 { return smoothstep(1f, 1f, 0.5f); }",
+        "value of `edge0` is equal to `edge1`",
+    );
+}
+
+/// Constant evaluation of `transpose` and `determinant`.
+#[test]
+fn const_eval_transpose_determinant() {
+    check_success(
+        "
+        enable f16;
+
+        // Matrices are written column by column, so the rows of `m` are
+        // (1, 3, 5) and (2, 4, 6).
+        const m = mat3x2(1.0, 2.0, 3.0, 4.0, 5.0, 6.0);
+        const_assert all(transpose(m)[0] == vec3(1.0, 3.0, 5.0));
+        const_assert all(transpose(m)[1] == vec3(2.0, 4.0, 6.0));
+        const_assert all(transpose(transpose(m))[2] == m[2]);
+        const_assert all(transpose(mat2x2(1, 2, 3, 4))[0] == vec2(1.0, 3.0));
+        const_assert all(transpose(mat2x2f(1.0, 2.0, 3.0, 4.0))[0] == vec2f(1.0, 3.0));
+        const_assert all(transpose(mat2x2h(1.0, 2.0, 3.0, 4.0))[1] == vec2h(2.0, 4.0));
+
+        // Columns that are zero values, or built from smaller vectors.
+        const_assert all(transpose(mat2x3f())[2] == vec2f());
+        const_assert all(transpose(mat2x3(vec3(vec2(1.0, 2.0), 3.0), vec3(4.0)))[1] == vec2(2.0, 4.0));
+        const_assert all(transpose(mat2x3f(vec3f(vec2f(), 3.0), vec3f(4.0, vec2f())))[2] == vec2f(3.0, 0.0));
+
+        const_assert determinant(mat2x2(1.0, 2.0, 3.0, 4.0)) == -2.0;
+        const_assert determinant(mat2x2(3.0, 4.0, 1.0, 2.0)) == 2.0;
+        const_assert determinant(mat3x3(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 10.0)) == -3.0;
+        const_assert determinant(mat4x4(1.0, 0.0, 2.0, -1.0, 3.0, 0.0, 0.0, 5.0, 2.0, 1.0, 4.0, -3.0, 1.0, 0.0, 5.0, 0.0)) == 30.0;
+        const_assert determinant(mat2x2(1, 2, 3, 4)) == -2.0;
+        const_assert determinant(mat2x2f(1.0, 2.0, 3.0, 4.0)) == -2f;
+        const_assert determinant(mat2x2h(1.0, 2.0, 3.0, 4.0)) == -2h;
+        const_assert determinant(mat4x4f()) == 0f;
+        const_assert determinant(mat2x2(m[0], vec2(3.0, 4.0))) == -2.0;
+
+        // An abstract result may be outside the range of `f32`.
+        const big = 1180591620717411303424.0; // 2^70
+        const_assert determinant(mat2x2(big, 0.0, 0.0, big)) / big / big == 1.0;
+        ",
+    );
+}
+
+/// A product that overflows inside `determinant` is a shader creation error,
+/// reported as it is for the same product written out.
+#[test]
+fn const_eval_determinant_overflow() {
+    check_error_matches(
+        "const x = determinant(mat2x2(1e200, 0.0, 0.0, 1e200));",
+        "Multiply operation overflowed",
+    );
+    check_error_matches(
+        "const x = determinant(mat3x3(1e200, 0.0, 0.0, 0.0, 1e200, 0.0, 0.0, 0.0, 1.0));",
+        "Multiply operation overflowed",
+    );
+    check_error_matches(
+        "const x = determinant(mat2x2f(1e30, 0.0, 0.0, 1e30));",
+        "Float literal is infinite",
+    );
+}
+
+/// A call whose arguments are all abstract is a const-expression wherever it
+/// appears, so it must not reach validation with an abstract type.
+#[test]
+fn const_eval_abstract_arguments_in_functions() {
+    check_validation! {
+        "fn f() -> f32 { return mix(1.0, 2.0, 0.5); }",
+        "fn f() -> f32 { let x = smoothstep(0.0, 1.0, 0.5); return x; }",
+        "fn f() -> mat2x2f { return transpose(mat2x2(1.0, 2.0, 3.0, 4.0)); }",
+        "fn f(a: f32) -> f32 { return a * determinant(mat2x2(1, 2, 3, 4)); }":
+        Ok(_)
+    }
+}
+
 /// offset + count  past the width of the operand is an error w shader creation
 /// when both are const expressions.
 #[test]

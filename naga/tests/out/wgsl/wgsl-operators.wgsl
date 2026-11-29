@@ -10,11 +10,15 @@ const short_circuit_3_: bool = true;
 const short_circuit_4_: bool = true;
 
 fn builtins() -> vec4<f32> {
+    var zero: vec4<f32> = v_f32_zero;
+
     let s1_ = select(0i, 1i, true);
     let s2_ = select(v_f32_zero, v_f32_one, true);
     let s3_ = vec4<f32>(1f, 1f, 1f, 1f);
-    let m1_ = mix(v_f32_zero, v_f32_one, v_f32_half);
-    let m2_ = mix(v_f32_zero, v_f32_one, 0.1f);
+    let _e14 = zero;
+    let m1_ = mix(_e14, v_f32_one, v_f32_half);
+    let _e18 = zero;
+    let m2_ = mix(_e18, v_f32_one, 0.1f);
     let b1_ = bitcast<f32>(1i);
     let b2_ = bitcast<vec4<f32>>(v_i32_one);
     let v_i32_zero = vec4<i32>(0i, 0i, 0i, 0i);
